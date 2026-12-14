@@ -11,7 +11,7 @@ from data import live_bundle, ticker_symbol
 from valuation import Assumptions, analyse
 from reports import excel
 
-app = FastAPI(title='FinSight Equity API', version='4.2')
+app = FastAPI(title='FinSight Equity API', version='4.3')
 app.add_middleware(CORSMiddleware, allow_origins=['https://nayangrover.github.io'], allow_methods=['GET','POST'], allow_headers=['Content-Type'])
 TTL=900
 MAX_CACHE=24
@@ -35,7 +35,7 @@ class ReportRequest(BaseModel):
     fade: float=Field(ge=0,le=20)
 
 @app.get('/api/health')
-def health(): return {'status':'ok','version':'4.2','provider':'Yahoo Finance via yfinance'}
+def health(): return {'status':'ok','version':'4.3','provider':'Yahoo Finance via yfinance'}
 
 def clean_cache():
     for k in list(cache):

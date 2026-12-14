@@ -39,22 +39,39 @@ def comps_table(peers):
     p=peers.copy(); mc=p.price*p.shares; ev=mc+p.debt-p.cash
     return pd.DataFrame({'Market cap':mc,'Enterprise value':ev,'EV/EBITDA':ev.where(ev>0)/p.ebitda.where(p.ebitda>0),'P/E':mc/p.net_income.where(p.net_income>0),'EV/Sales':ev.where(ev>0)/p.revenue.where(p.revenue>0)})
 
+def value(c,k):
+    v=c.get(k)
+    return float(v) if v is not None and np.isfinite(v) else np.nan
+
 def implied_price_from_comps(c,table):
-    valid=table[['EV/EBITDA','P/E','EV/Sales']]; m=valid.median().where(valid.count()>=2); nd=c['debt']-c['cash']; s=c['shares']
-    return pd.Series({'EV/EBITDA':(m['EV/EBITDA']*c['ebitda']-nd)/s if c['ebitda']>0 else np.nan,'P/E':m['P/E']*c['net_income']/s if c['net_income']>0 else np.nan,'EV/Sales':(m['EV/Sales']*c['revenue']-nd)/s if c['revenue']>0 else np.nan})
+    valid=table[['EV/EBITDA','P/E','EV/Sales']]; m=valid.median().where(valid.count()>=2)
+    nd=value(c,'debt')-value(c,'cash'); s=value(c,'shares')
+    return pd.Series({'EV/EBITDA':(m['EV/EBITDA']*value(c,'ebitda')-nd)/s if value(c,'ebitda')>0 and s>0 else np.nan,'P/E':m['P/E']*value(c,'net_income')/s if value(c,'net_income')>0 and s>0 else np.nan,'EV/Sales':(m['EV/Sales']*value(c,'revenue')-nd)/s if value(c,'revenue')>0 and s>0 else np.nan})
 
 def key_ratios(c):
-    mc=c['price']*c['shares']; ev=mc+c['debt']-c['cash']; div=lambda n,d: n/d if d>0 else np.nan
-    return pd.Series({'Market cap':mc,'Enterprise value':ev,'P/E':div(mc,c['net_income']),'EV/EBITDA':div(ev,c['ebitda']),'EV/Sales':div(ev,c['revenue']),'EBITDA margin':div(c['ebitda'],c['revenue']),'Net margin':div(c['net_income'],c['revenue']),'ROE (ending equity)':div(c['net_income'],c['equity']),'Net debt/EBITDA':div(c['debt']-c['cash'],c['ebitda'])})
+    v=lambda k:value(c,k); mc=v('price')*v('shares'); ev=mc+v('debt')-v('cash'); div=lambda n,d: n/d if d>0 else np.nan
+    return pd.Series({'Market cap':mc,'Enterprise value':ev,'P/E':div(mc,v('net_income')),'EV/EBITDA':div(ev,v('ebitda')) if ev>0 else np.nan,'EV/Sales':div(ev,v('revenue')) if ev>0 else np.nan,'EBITDA margin':div(v('ebitda'),v('revenue')),'Net margin':div(v('net_income'),v('revenue')),'ROE (ending equity)':div(v('net_income'),v('equity')),'Net debt/EBITDA':div(v('debt')-v('cash'),v('ebitda'))})
 
 def analyse(c,peers,a):
-    a.validate(); ke=capm(a.rf,c['beta'],a.erp); w=wacc(c['price']*c['shares'],c['debt'],ke,a.kd,a.tax); nd=c['debt']-c['cash']; fcf=c['fcf0'] if 'fcf0' in c else c['ebit']*(1-a.tax)+c['da']-c['capex']+c['wc_cash']
-    calc=lambda growth,rate=w,g=a.terminal: dcf(fcf,growth,rate,g,nd,c['shares'])
-    d=calc(a.growth); s=sensitivity(fcf,a.growth,nd,c['shares'],[w+x for x in (-.01,-.005,0,.005,.01)],[a.terminal+x for x in (-.005,-.0025,0,.0025,.005)])
-    t=comps_table(peers); imp=implied_price_from_comps(c,t)
-    scenarios=pd.Series({name:calc(tuple(x+shift for x in a.growth))['value_per_share'] for name,shift in [('Bear',-.03),('Base',0),('Bull',.03)]})
-    fn=lambda g:calc((g,)*5)['value_per_share']-c['price']
-    try: reverse=brentq(fn,-.95,2.0)
-    except ValueError: reverse=np.nan
+    a.validate(); v=lambda k:value(c,k); mc=v('price')*v('shares'); ke=capm(a.rf,v('beta'),a.erp); nd=v('debt')-v('cash'); w=wacc(mc,v('debt'),ke,a.kd,a.tax) if mc>0 and v('debt')>=0 else np.nan
+    fcf=v('fcf0') if 'fcf0' in c else v('ebit')*(1-a.tax)+v('da')-v('capex')+v('wc_cash')
+    t=comps_table(peers); imp=implied_price_from_comps(c,t); ws=[w+x for x in (-.01,-.005,0,.005,.01)]; gs=[a.terminal+x for x in (-.005,-.0025,0,.0025,.005)]
+    calc=lambda growth,rate=w,g=a.terminal: dcf(fcf,growth,rate,g,nd,v('shares'))
+    problem=''; reverse=np.nan
+    try: d=calc(a.growth)
+    except ValueError as exc:
+        missing=[k for k in ('shares','beta','debt','cash','ebit','da','capex','wc_cash') if not np.isfinite(v(k)) and not (k in ('ebit','da','capex','wc_cash') and 'fcf0' in c)]
+        problem='DCF unavailable: '+('missing '+', '.join(missing) if missing else str(exc))
+        d=dict(fcf=np.full(5,np.nan),pv_fcf=np.full(5,np.nan),terminal_value=np.nan,pv_terminal=np.nan,enterprise_value=np.nan,equity_value=np.nan,value_per_share=np.nan,tv_share_of_ev=np.nan)
+    if not problem:
+        s=sensitivity(fcf,a.growth,nd,v('shares'),ws,gs)
+        fn=lambda g:calc((g,)*5)['value_per_share']-v('price')
+        try: reverse=brentq(fn,-.95,2.0)
+        except ValueError: pass
+    else: s=pd.DataFrame(np.nan,index=pd.Index(ws,name='WACC'),columns=pd.Index(gs,name='Terminal growth'))
+    scenarios={}
+    for name,shift in [('Bear',-.03),('Base',0),('Bull',.03)]:
+        try: scenarios[name]=calc(tuple(x+shift for x in a.growth))['value_per_share']
+        except ValueError: scenarios[name]=np.nan
     forecasts=pd.DataFrame({'FCFF growth':a.growth,'FCFF':d['fcf'],'Discount factor':1/(1+w)**np.arange(1,6),'PV of FCFF':d['pv_fcf']},index=pd.Index(range(1,6),name='Year'))
-    return dict(ke=ke,wacc=w,dcf=d,sens=s,comps=t,implied=imp,ratios=key_ratios(c),scenarios=scenarios,reverse=reverse,forecasts=forecasts,fcf0=fcf)
+    return dict(ke=ke,wacc=w,dcf=d,sens=s,comps=t,implied=imp,ratios=key_ratios(c),scenarios=pd.Series(scenarios),reverse=reverse,forecasts=forecasts,fcf0=fcf,dcf_issue=problem)
