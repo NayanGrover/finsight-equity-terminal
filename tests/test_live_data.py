@@ -110,51 +110,6 @@ def test_calculated_beta_fallback(monkeypatch):
     monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=MissingBeta))
     c=fetch_live('AAA.NS'); assert c['beta']==pytest.approx(1.5); assert '^NSEI' in c['beta_source']
 
-class FilingTicker(MissingCurrencyTicker):
-    def __init__(self,symbol):
-        super().__init__(symbol)
-        from data import _NSE_FILINGS
-        self.quote='INR'
-        _,revenue,assets,_=_NSE_FILINGS[(symbol,'2026-03-31')]
-        date=pd.Timestamp('2026-03-31')
-        self.income_stmt.columns=[date]; self.balance_sheet.columns=[date]; self.cashflow.columns=[date]
-        self.income_stmt.loc['Total Revenue',date]=revenue*100000
-        self.balance_sheet.loc['Total Assets',date]=assets*100000
-    def raw(self,*args,**kwargs): return {}
-    def history(self,**kwargs):
-        return pd.DataFrame({'Close':[2500,2510],'Adj Close':[2500,2510]},index=pd.to_datetime(['2026-12-01','2026-12-02']))
-
-@pytest.mark.parametrize('ticker',['ASIANPAINT.NS','BERGEPAINT.NS','INDIGOPNTS.NS','KANSAINER.NS','MARUTI.NS'])
-def test_audited_filing_currency_fallback(monkeypatch,ticker):
-    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=FilingTicker))
-    c=fetch_live(ticker); assert c['currency']==c['reporting_currency']=='INR'
-    assert c['fx_rate']==1 and 'nsearchives.nseindia.com' in c['reporting_currency_source']
-    assert c['revenue']==FilingTicker(ticker).income_stmt.loc['Total Revenue'].iloc[0]
-
-@pytest.mark.parametrize('field,scale',[('revenue',.01),('assets',100000)])
-def test_filing_mismatch_rejected(monkeypatch,field,scale):
-    class Mismatch(FilingTicker):
-        def __init__(self,symbol):
-            super().__init__(symbol)
-            df,key=(self.income_stmt,'Total Revenue') if field=='revenue' else (self.balance_sheet,'Total Assets')
-            df.loc[key]*=scale
-    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=Mismatch))
-    with pytest.raises(ValueError,match='does not reconcile'): fetch_live('ASIANPAINT.NS')
-
-def test_filing_fallback_not_applied_to_other_period(monkeypatch):
-    class OtherPeriod(FilingTicker):
-        def __init__(self,symbol):
-            super().__init__(symbol)
-            for df in (self.income_stmt,self.balance_sheet,self.cashflow): df.columns=[pd.Timestamp('2025-03-31')]
-    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=OtherPeriod))
-    with pytest.raises(ValueError,match='financial reporting currency unavailable'): fetch_live('ASIANPAINT.NS')
-
-def test_filing_partial_yahoo_conflict(monkeypatch):
-    class Conflict(FilingTicker):
-        def raw(self,*args,**kwargs): return {'timeseries':{'result':[{'annualTotalRevenue':[{'asOfDate':'2026-03-31','currencyCode':'USD','reportedValue':{'raw':123}}]}]}}
-    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=Conflict))
-    with pytest.raises(ValueError,match='conflicts with audited NSE filing'): fetch_live('ASIANPAINT.NS')
-
 def test_fast_info_shares(monkeypatch):
     class FastShares(Ticker):
         def __init__(self,symbol): super().__init__(symbol); self.info.pop('sharesOutstanding')

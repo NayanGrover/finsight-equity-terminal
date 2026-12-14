@@ -8,29 +8,30 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
-from test_live_data import Ticker, FilingTicker, DATE
+from test_live_data import Ticker, DATE
 from data import fetch_live
 from valuation import analyse, Assumptions
 import server
 
-class V2Revenue(FilingTicker):
+class V2Revenue(Ticker):
     def __init__(self,symbol):
         super().__init__(symbol)
         self.rev=self.income_stmt.loc['Total Revenue'].iloc[0]
         self.income_stmt=self.income_stmt.drop('Total Revenue')
         self.income_stmt.loc['OperatingRevenue']=self.rev*.9
+        self._data=SimpleNamespace(get_raw_json=self.raw)
     def raw(self,url,params,timeout):
         assert 'EQ2CG_12M' in params['type']
-        return {'timeseries':{'result':[{'meta':{'type':['EQ2CG_12M']},'EQ2CG_12M':[{'asOfDate':'2026-03-31','dataIdV2':'EQ2CG','restatedValue':{'raw':self.rev}}]}]}}
+        return {'timeseries':{'result':[{'EQ2CG_12M':[{'asOfDate':str(DATE.date()),'currencyCode':'INR','restatedValue':{'raw':self.rev}}]}]}}
 
 def setup(monkeypatch,cls):
     monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=cls)); server.cache.clear()
     return TestClient(server.app)
 
-def test_asian_paints_v2_and_filing(monkeypatch):
+def test_v2_revenue_dynamic(monkeypatch):
     client=setup(monkeypatch,V2Revenue)
-    r=client.post('/api/research',json={'ticker':'ASIANPAINT.NS'}); assert r.status_code==200,r.text
-    c=r.json(); assert c['revenue']==3558354*100000 and c['currency']=='INR' and c['reporting_currency']=='INR'; assert 'EQ2CG_12M' in c['field_sources'] and not c['data_warnings']
+    r=client.post('/api/research',json={'ticker':'AAA.NS'}); assert r.status_code==200,r.text
+    c=r.json(); assert c['revenue']==10000 and c['currency']=='INR' and c['reporting_currency']=='INR'; assert 'EQ2CG_12M' in c['field_sources'] and not c['data_warnings']
 
 @pytest.mark.parametrize('attr,key,field',[
  ('income_stmt','Total Revenue','revenue'),('income_stmt','EBITDA','ebitda'),('income_stmt','Net Income','net_income'),('income_stmt','Operating Income','ebit'),('balance_sheet','Total Debt','debt'),('balance_sheet','Cash And Cash Equivalents','cash'),('balance_sheet','Stockholders Equity','equity'),('cashflow','Depreciation And Amortization','da'),('cashflow','Capital Expenditure','capex'),('cashflow','Change In Working Capital','wc_cash')])

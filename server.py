@@ -2,7 +2,7 @@
 import json, logging, threading, time, uuid
 from pathlib import Path
 from collections import OrderedDict
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field
 from data import live_bundle, ticker_symbol
 from valuation import Assumptions, analyse
 from reports import excel
+from company_search import lookup
 
-app = FastAPI(title='FinSight Equity API', version='4.3')
+app = FastAPI(title='FinSight Equity API', version='4.5')
 app.add_middleware(CORSMiddleware, allow_origins=['https://nayangrover.github.io'], allow_methods=['GET','POST'], allow_headers=['Content-Type'])
 TTL=900
 MAX_CACHE=24
@@ -35,7 +36,15 @@ class ReportRequest(BaseModel):
     fade: float=Field(ge=0,le=20)
 
 @app.get('/api/health')
-def health(): return {'status':'ok','version':'4.3','provider':'Yahoo Finance via yfinance'}
+def health(): return {'status':'ok','version':'4.5','provider':'Yahoo Finance via yfinance'}
+
+@app.get('/api/search')
+def search(q: str=Query(min_length=2,max_length=100)):
+    try: return {'results':lookup(q)}
+    except ValueError as exc: raise HTTPException(422,str(exc)) from exc
+    except Exception as exc:
+        logging.warning('Yahoo search failed: %s',type(exc).__name__)
+        raise HTTPException(502,'Yahoo company search is temporarily unavailable. Retry or enter the ticker directly.') from exc
 
 def clean_cache():
     for k in list(cache):

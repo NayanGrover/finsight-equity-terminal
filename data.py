@@ -4,6 +4,7 @@ import re
 import logging
 import numpy as np
 import pandas as pd
+from yahoo_pages import fetch_statement
 
 PEER_FIELDS=['price','shares','debt','cash','ebitda','net_income','revenue']
 META=['currency','quote_currency','reporting_currency','fx_rate','fx_date','fx_source','fiscal_date','price_date','source','quote_currency_source','reporting_currency_source','field_sources','data_warnings']
@@ -64,6 +65,11 @@ def frame(t,attr):
 
 def annual_raw(t,ticker,keys,asof):
     # Bounded, targeted query. v2 uses restatedValue; legacy uses reportedValue.
+    keys=list(dict.fromkeys(keys))
+    if len(keys)>18:
+        result={}
+        for i in range(0,len(keys),18): result.update(annual_raw(t,ticker,keys[i:i+18],asof))
+        return result
     url=f'https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}'
     end=pd.Timestamp(asof,tz='UTC')+pd.Timedelta(days=2)
     start=end-pd.Timedelta(days=370*4)
@@ -117,57 +123,6 @@ def quote_currency(t,info,ticker):
     raw=optional(lambda: t.fast_info['currency'])
     if valid_currency(raw): return raw,'Yahoo fast_info'
     raise ValueError(f'{ticker}: Yahoo did not return the listing currency in quote or price metadata. Retry later; no currency is assumed.')
-
-# Audited consolidated FY26 NSE filings, amounts originally in INR lakhs.
-# These are validation anchors only: never substitute them for Yahoo financial values.
-# Keyed by exact primary listing and period; never infer reporting currency from suffix.
-_NSE_FILINGS = {
-    ('ASIANPAINT.NS','2026-03-31'): ('Asian Paints Limited',3558354,3453449,'174871_15072026203521'),
-    ('BERGEPAINT.NS','2026-03-31'): ('Berger Paints India Limited',1188025,1005726,'156976_12052026183722'),
-    ('INDIGOPNTS.NS','2026-03-31'): ('Indigo Paints Limited',140501.68,162895.15,'160368_22052026203414'),
-    ('KANSAINER.NS','2026-03-31'): ('Kansai Nerolac Paints Limited',805191,871111,'155896_06052026203655'),
-    ('MARUTI.NS','2026-03-31'): ('Maruti Suzuki India Limited',18331600,14888100,'153810_28042026194740'),
-}
-
-def filing_currency(t,ticker,date,codes,frames=None):
-    day=str(pd.Timestamp(date).date())
-    entry=_NSE_FILINGS.get((ticker,day))
-    if entry is None: return None
-    if codes and codes != {'INR'}:
-        raise ValueError(f'{ticker}: Yahoo statement currency conflicts with audited NSE filing. No conversion made.')
-    name,rev_lakh,assets_lakh,filing_id=entry
-    # Both income and balance sheet must match the filing in major INR units.
-    # Allow vendor classification/rounding differences up to 5%, not FX or unit mismatches.
-    for actual,expected,label in [(row(frames['inc'] if frames is not None else t.income_stmt,['Total Revenue'],date),rev_lakh*100000,'revenue'),(row(frames['bs'] if frames is not None else t.balance_sheet,['Total Assets'],date),assets_lakh*100000,'total assets')]:
-        if not np.isclose(actual,expected,rtol=.05,atol=0):
-            raise ValueError(f'{ticker}: Yahoo {label} does not reconcile within 5% to audited INR filing for {day}. Cannot confirm reporting currency or units.')
-    url='https://nsearchives.nseindia.com/corporate/ixbrl/INTEGRATED_FILING_INDAS_'+filing_id+'_iXBRL_WEB.html'
-    return 'INR',f'Audited NSE consolidated filing ({day}); Yahoo revenue and assets checked within 5%: {url}'
-
-def statement_currency(t,info,ticker,date,full):
-    raw=info.get('financialCurrency')
-    if valid_currency(raw): return raw,'Yahoo financialCurrency metadata'
-    # Read the currency on the actual annual records, not the exchange suffix.
-    # yfinance's formatted statements discard currencyCode from the raw payload.
-    keys=['annualTotalRevenue','annualTotalAssets'] + (['annualCapitalExpenditure'] if full else [])
-    day=pd.Timestamp(date).date(); start=pd.Timestamp(day,tz='UTC')-pd.Timedelta(days=7); end=pd.Timestamp(day,tz='UTC')+pd.Timedelta(days=7)
-    url=f'https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}'
-    params={'symbol':ticker,'type':','.join(keys),'period1':int(start.timestamp()),'period2':int(end.timestamp())}
-    payload=optional(lambda: t._data.get_raw_json(url,params=params,timeout=15),{}) or {}
-    results=(payload.get('timeseries') or {}).get('result') or []
-    found={k:set() for k in keys}
-    for series in results:
-        for key in keys:
-            for item in (series.get(key) or []):
-                if not isinstance(item,dict) or item.get('asOfDate')!=str(day): continue
-                code=item.get('currencyCode')
-                if valid_currency(code) and number((item.get('reportedValue') or {}).get('raw')): found[key].add(code)
-    codes=set().union(*found.values())
-    if len(codes)>1: raise ValueError(f'{ticker}: Yahoo annual statements report conflicting currencies. Cannot combine them safely.')
-    if len(codes)==1 and all(found.values()): return codes.pop(),'Yahoo annual statement currencyCode (income, balance sheet'+(', cash flow' if full else '')+')'
-    verified=filing_currency(t,ticker,date,codes)
-    if verified: return verified
-    raise ValueError(f'{ticker}: Yahoo financial reporting currency unavailable for {day}; no verified filing fallback for this ticker and period. No currency assumed.')
 
 def latest_shares(t,info,price_date):
     shares=info.get('sharesOutstanding')
@@ -245,6 +200,14 @@ def fetch_live(ticker,full=True,allow_partial=False):
     raw=annual_raw(t,ticker,keys,price_date) if keys else {}
     # Ignore code-only newer dates if existing annual period known, avoiding mismatched fiscal years.
     if latest is None and raw: latest=max(d for _,d in raw)
+    pages={}
+    def page(g):
+        if g not in pages: pages[g]=optional(lambda:fetch_statement(t,ticker,g))
+        return pages[g]
+    if latest is None:
+        for g in frames: page(g)
+        page_dates=[d for entry in pages.values() if entry for d in entry[0].columns if d.date()<=pd.Timestamp(price_date).date()]
+        if page_dates: latest=max(page_dates)
     if latest is None:
         issue(ValueError(f'{ticker}: annual financial statements unavailable.'))
         c['data_warnings']=' | '.join(warnings); c['field_sources']=''; return c
@@ -261,24 +224,49 @@ def fetch_live(ticker,full=True,allow_partial=False):
                 if v is None:
                     v=rv; provenance[k]='Yahoo annual '+key
         vals[k]=v
-    # Derive only from explicit, compatible financial line items. Never assume zero debt or working capital.
+    # If the legacy API is incomplete, try Yahoo's published annual statement pages.
+    # Use explicit date and currency, never infer either from the ticker suffix.
+    # When the API currency is unverified, keep only page-sourced or currency-tagged values.
+    raw_currency=info.get('financialCurrency')
+    metadata_verified=valid_currency(raw_currency)
+    needed_groups={g for k,(g,_) in fields.items() if k in needed and vals.get(k) is None}
+    if not metadata_verified and groups!=set(frames): needed_groups.update(frames)
+    page_codes=set()
+    for g in needed_groups:
+        entry=page(g)
+        if not entry: continue
+        df,code,url=entry
+        if latest not in df.columns or not valid_currency(code): continue
+        page_codes.add(code)
+        # When currency is not established by API, prefer the page's own numbers for its group.
+        # A matching explicit currency anchor permits the API's other fields in that group.
+        if not metadata_verified and g not in groups:
+            for k,(group,_) in fields.items():
+                if group==g: vals[k]=None; provenance.pop(k,None)
+        groups.add(g)
+        for k,(group,names) in fields.items():
+            if group!=g or vals.get(k) is not None: continue
+            v=getrow(df,names,latest)
+            if v is not None: vals[k]=v; provenance[k]='Yahoo annual statement page: '+url+' ('+next(n for n in names if getrow(df,[n],latest) is not None)+')'
+    codes.update(page_codes)
+    # Derive only from explicit, compatible line items.
     if vals.get('debt') is None and all(vals.get(k) is not None for k in ('current_debt','long_debt')):
         vals['debt']=vals['current_debt']+vals['long_debt']; provenance['debt']='Current + long-term debt including capital leases'
     if vals.get('ebitda') is None and all(vals.get(k) is not None for k in ('ebit','ebitda_da')):
         vals['ebitda']=vals['ebit']+vals['ebitda_da']; provenance['ebitda']='Operating income + reconciled depreciation (operating EBITDA proxy)'
     try:
-        raw_currency=info.get('financialCurrency')
         if len(codes)>1: raise ValueError(f'{ticker}: Yahoo annual statements report conflicting currencies.')
-        if valid_currency(raw_currency):
+        if metadata_verified:
             if codes and codes!={raw_currency}: raise ValueError(f'{ticker}: Yahoo annual statements report conflicting currencies.')
             reporting,rsource=raw_currency,'Yahoo financialCurrency metadata'
-        elif codes and groups==set(frames): reporting,rsource=next(iter(codes)),'Yahoo annual statement currencyCode (income, balance sheet'+(', cash flow' if full else '')+')'
+        elif codes:
+            reporting=next(iter(codes)); rsource='Yahoo annual statement currencyCode'+(' / explicit statement page currency' if page_codes else '')
+            # Do not erase verified groups merely because an unrelated statement lacks currency.
+            for k,(g,_) in fields.items():
+                if g not in groups: vals[k]=None; provenance.pop(k,None)
+            if groups!=set(frames): warnings.append('Unverified statement currency in '+', '.join(sorted(set(frames)-groups))+'; those fields excluded.')
         else:
-            # Use recovered revenue in the filing check; check both anchors, not ticker suffix.
-            anchors={'inc':pd.DataFrame({latest:{'Total Revenue':vals.get('revenue')}}),'bs':pd.DataFrame({latest:{'Total Assets':vals.get('assets')}})}
-            verified=filing_currency(t,ticker,latest,codes,anchors)
-            if not verified: raise ValueError(f'{ticker}: Yahoo financial reporting currency unavailable for {latest.date()}; no verified filing fallback.')
-            reporting,rsource=verified
+            raise ValueError(f'{ticker}: Yahoo financial reporting currency unavailable for {latest.date()}. No currency assumed.')
         report_currency,report_scale=currency_unit(reporting); fx,fxdate,fxsource=fx_rate(yf,report_currency,currency,price_date)
         c.update(reporting_currency=reporting,reporting_currency_source=rsource,fx_rate=fx,fx_date=fxdate,fx_source=fxsource)
         for k,v in vals.items():
