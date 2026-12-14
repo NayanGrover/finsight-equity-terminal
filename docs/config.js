@@ -1,3 +1,2 @@
-// Set this to the actual Render service URL (no trailing slash) for GitHub Pages.
-// Leave empty when accessing the dashboard directly on the API server or locally.
-window.FINSIGHT_API_BASE = "";
+// GitHub Pages uses the deployed FinSight API; Render uses its own origin.
+window.FINSIGHT_API_BASE = "https://finsight-equity-terminal.onrender.com";
