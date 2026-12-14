@@ -37,7 +37,7 @@ def test_missing_row():
 def test_peer_validation():
     with pytest.raises(ValueError): live_bundle('WMT',['WMT','A','B','C'])
 def test_excel():
-    c,p,a=setup(); r=analyse(c,p,a); w=load_workbook(BytesIO(excel(c,p,r,a)),data_only=True); assert len(w.sheetnames)==10; assert w['Sensitivity'].max_row==6; assert w['Inputs']['B4'].value=='synthetic'
+    c,p,a=setup(); r=analyse(c,p,a); w=load_workbook(BytesIO(excel(c,p,r,a)),data_only=True); assert len(w.sheetnames)==12 and 'Assumption audit' in w.sheetnames; assert w['Sensitivity'].max_row==6; assert w['Inputs']['B4'].value=='synthetic'
 def test_tear_sheet():
     c,p,a=setup(); assert 'SYNTHETIC' in tear_sheet(c,analyse(c,p,a),a)
 def test_charts():

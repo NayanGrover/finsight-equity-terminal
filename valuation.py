@@ -52,8 +52,12 @@ def key_ratios(c):
     v=lambda k:value(c,k); mc=v('price')*v('shares'); ev=mc+v('debt')-v('cash'); div=lambda n,d: n/d if d>0 else np.nan
     return pd.Series({'Market cap':mc,'Enterprise value':ev,'P/E':div(mc,v('net_income')),'EV/EBITDA':div(ev,v('ebitda')) if ev>0 else np.nan,'EV/Sales':div(ev,v('revenue')) if ev>0 else np.nan,'EBITDA margin':div(v('ebitda'),v('revenue')),'Net margin':div(v('net_income'),v('revenue')),'ROE (ending equity)':div(v('net_income'),v('equity')),'Net debt/EBITDA':div(v('debt')-v('cash'),v('ebitda'))})
 
-def analyse(c,peers,a):
-    a.validate(); v=lambda k:value(c,k); mc=v('price')*v('shares'); ke=capm(a.rf,v('beta'),a.erp); nd=v('debt')-v('cash'); w=wacc(mc,v('debt'),ke,a.kd,a.tax) if mc>0 and v('debt')>=0 else np.nan
+def analyse(c,peers,a,allow_missing=False):
+    if not allow_missing: a.validate()
+    else:
+        # Missing parameters remain NaN; finite supplied inputs still require valid bounds.
+        if len(a.growth)!=5 or (np.isfinite(a.tax) and not 0<=a.tax<1): raise ValueError("Invalid growth or tax assumption")
+    v=lambda k:value(c,k); mc=v('price')*v('shares'); ke=capm(a.rf,v('beta'),a.erp); nd=v('debt')-v('cash'); w=wacc(mc,v('debt'),ke,a.kd,a.tax) if mc>0 and v('debt')>=0 else np.nan
     fcf=v('fcf0') if 'fcf0' in c else v('ebit')*(1-a.tax)+v('da')-v('capex')+v('wc_cash')
     t=comps_table(peers); imp=implied_price_from_comps(c,t); ws=[w+x for x in (-.01,-.005,0,.005,.01)]; gs=[a.terminal+x for x in (-.005,-.0025,0,.0025,.005)]
     calc=lambda growth,rate=w,g=a.terminal: dcf(fcf,growth,rate,g,nd,v('shares'))
@@ -61,6 +65,7 @@ def analyse(c,peers,a):
     try: d=calc(a.growth)
     except ValueError as exc:
         missing=[k for k in ('shares','beta','debt','cash','ebit','da','capex','wc_cash') if not np.isfinite(v(k)) and not (k in ('ebit','da','capex','wc_cash') and 'fcf0' in c)]
+        missing += [k for k,x in [('risk-free rate',a.rf),('equity risk premium',a.erp),('cost of debt',a.kd),('tax rate',a.tax),('terminal growth',a.terminal),('forecast growth/fade',a.growth[0])] if not np.isfinite(x)]
         problem='DCF unavailable: '+('missing '+', '.join(missing) if missing else str(exc))
         d=dict(fcf=np.full(5,np.nan),pv_fcf=np.full(5,np.nan),terminal_value=np.nan,pv_terminal=np.nan,enterprise_value=np.nan,equity_value=np.nan,value_per_share=np.nan,tv_share_of_ev=np.nan)
     if not problem:

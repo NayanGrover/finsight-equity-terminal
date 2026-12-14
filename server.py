@@ -11,8 +11,9 @@ from data import live_bundle, ticker_symbol
 from valuation import Assumptions, analyse
 from reports import excel
 from company_search import lookup
+from adaptive import derive, KEYS
 
-app = FastAPI(title='FinSight Equity API', version='4.5')
+app = FastAPI(title='FinSight Equity API', version='4.6')
 app.add_middleware(CORSMiddleware, allow_origins=['https://nayangrover.github.io'], allow_methods=['GET','POST'], allow_headers=['Content-Type'])
 TTL=900
 MAX_CACHE=24
@@ -27,16 +28,16 @@ class ResearchRequest(BaseModel):
 
 class ReportRequest(BaseModel):
     snapshot: str=Field(min_length=32,max_length=32)
-    rf: float=Field(ge=0,le=30)
-    erp: float=Field(ge=0,le=30)
-    kd: float=Field(ge=0,le=40)
-    tax: float=Field(ge=0,le=70)
-    term: float=Field(ge=-10,le=15)
-    growth: float=Field(ge=-50,le=100)
-    fade: float=Field(ge=0,le=20)
+    rf: float|None=Field(default=None,ge=0,le=30)
+    erp: float|None=Field(default=None,ge=0,le=30)
+    kd: float|None=Field(default=None,ge=0,le=40)
+    tax: float|None=Field(default=None,ge=0,le=70)
+    term: float|None=Field(default=None,ge=-10,le=15)
+    growth: float|None=Field(default=None,ge=-50,le=100)
+    fade: float|None=Field(default=None,ge=-30,le=30)
 
 @app.get('/api/health')
-def health(): return {'status':'ok','version':'4.5','provider':'Yahoo Finance via yfinance'}
+def health(): return {'status':'ok','version':'4.6','provider':'Yahoo Finance via yfinance'}
 
 @app.get('/api/search')
 def search(q: str=Query(min_length=2,max_length=100)):
@@ -69,7 +70,12 @@ def research(req: ResearchRequest):
         for snapshot,(_,k,c,p) in cache.items():
             if k==key: return serialize(c,p,snapshot)
     if not upstream.acquire(blocking=False): raise HTTPException(503,'The research server is busy. Please retry shortly.')
-    try: c,p=live_bundle(ticker,peers)
+    try:
+        c,p=live_bundle(ticker,peers)
+        try: c['adaptive']=derive(c,p)
+        except Exception:
+            logging.exception('Adaptive assumptions could not be derived for %s',ticker)
+            c['adaptive']={'values':dict.fromkeys(KEYS),'sources':dict.fromkeys(KEYS,'Automatic source unavailable; analyst input required.'),'context':{},'warnings':['Automatic estimation unavailable. Market data and ratios remain available.']}
     except ValueError as e: raise HTTPException(422,str(e)) from e
     except Exception as e:
         logging.exception('Yahoo request failed for %s',ticker)
@@ -87,8 +93,12 @@ def report(req: ReportRequest):
         clean_cache(); item=cache.get(req.snapshot)
     if item is None: raise HTTPException(410,'Research snapshot expired. Load the company again before exporting.')
     _,_,c,p=item
-    a=Assumptions(req.rf/100,req.erp/100,req.tax/100,req.kd/100,tuple((req.growth-i*req.fade)/100 for i in range(5)),req.term/100,'User-adjustable illustrative assumptions; verify country-specific inputs and dates.')
-    try: body=excel(c,p,analyse(c,p,a),a)
+    auto=c.get('adaptive',{}); defaults=auto.get('values',{}); sources=auto.get('sources',{}); used={k:getattr(req,k) for k in KEYS}
+    labels={k:('Unavailable' if v is None else sources.get(k,'Automatic estimate') if defaults.get(k) is not None and abs(v-defaults[k])<1e-7 else 'Analyst override') for k,v in used.items()}
+    to_rate=lambda x: x/100 if x is not None else float('nan')
+    path=tuple(to_rate(req.growth)-i*to_rate(req.fade) for i in range(5))
+    a=Assumptions(to_rate(req.rf),to_rate(req.erp),to_rate(req.tax),to_rate(req.kd),path,to_rate(req.term),'; '.join(f'{k}: {v}' for k,v in labels.items()))
+    try: body=excel(c,p,analyse(c,p,a,allow_missing=True),a)
     except ValueError as e: raise HTTPException(422,str(e)) from e
     return Response(body,media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',headers={'Content-Disposition':f'attachment; filename="{c["ticker"]}_research.xlsx"'})
 

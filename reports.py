@@ -1,5 +1,6 @@
 """Create portable charts, a tear sheet, and an Excel analysis snapshot."""
 from io import BytesIO
+import json
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -22,11 +23,13 @@ def tear_sheet(c,r,a):
     return '\n\n'.join(lines)
 
 def excel(c,peers,r,a):
-    buf=BytesIO(); meta={k:v for k,v in c.items() if k not in ('hist','news')}; meta.update({'risk_free':a.rf,'equity_risk_premium':a.erp,'tax':a.tax,'cost_of_debt':a.kd,'terminal_growth':a.terminal,'assumption_sources':a.source,'Disclaimer':DISCLAIMER,'FCFF method':'EBIT*(1-tax) + D&A - capex + cash-flow working-capital contribution','Reverse DCF constant growth':r['reverse'],'WACC':r['wacc'],'Cost of equity':r['ke']}); summary={k:v for k,v in r['dcf'].items() if np.isscalar(v)}; summary['DCF availability']=r.get('dcf_issue') or 'Available'; summary['Currency']=c['currency']; summary['Reference price']=c['price']; summary['Base FCFF']=r['fcf0']; summary['DCF price difference']=summary['value_per_share']/c['price']-1
+    buf=BytesIO(); meta={k:(json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v) for k,v in c.items() if k not in ('hist','news','adaptive')}; meta.update({'risk_free':a.rf,'equity_risk_premium':a.erp,'tax':a.tax,'cost_of_debt':a.kd,'terminal_growth':a.terminal,'assumption_sources':a.source,'Disclaimer':DISCLAIMER,'FCFF method':'EBIT*(1-tax) + D&A - capex + cash-flow working-capital contribution','Reverse DCF constant growth':r['reverse'],'WACC':r['wacc'],'Cost of equity':r['ke']}); summary={k:v for k,v in r['dcf'].items() if np.isscalar(v)}; summary['DCF availability']=r.get('dcf_issue') or 'Available'; summary['Currency']=c['currency']; summary['Reference price']=c['price']; summary['Base FCFF']=r['fcf0']; summary['DCF price difference']=summary['value_per_share']/c['price']-1
     sens=r['sens'].copy(); sens.index=[f'{x:.2%}' for x in sens.index]; sens.columns=[f'{x:.2%}' for x in sens.columns]
     hist=c['hist'].copy(); hist.index=pd.to_datetime(hist.index).tz_localize(None); hist=pd.DataFrame({'Adjusted close':hist,'SMA 50':hist.rolling(50).mean(),'SMA 200':hist.rolling(200).mean()})
+    auto=c.get('adaptive',{}); automatic=auto.get('values',{}); source=auto.get('sources',{}); actual={'rf':a.rf*100,'erp':a.erp*100,'kd':a.kd*100,'tax':a.tax*100,'term':a.terminal*100,'growth':a.growth[0]*100,'fade':(a.growth[0]-a.growth[1])*100};
+    audit=pd.DataFrame([{'Assumption':k,'Automatic estimate (%)':automatic.get(k),'Applied (%)':v,'Mode':'Unavailable' if not np.isfinite(v) else 'Automatic' if automatic.get(k) is not None and abs(v-automatic[k])<1e-6 else 'Analyst override','Automatic basis':source.get(k,'Not available')} for k,v in actual.items()]).set_index('Assumption')
     with pd.ExcelWriter(buf,engine='openpyxl') as wr:
-        for name,df in [('Inputs',pd.Series(meta,name='Value').to_frame()),('DCF',pd.Series(summary,name='Value').to_frame()),('Forecast',r['forecasts']),('Sensitivity',sens),('Peer inputs',peers),('Peer multiples',r['comps'].join(peers[['currency']]) if 'currency' in peers else r['comps']),('Implied prices',r['implied'].to_frame('Value per share ('+c['currency']+')')),('Scenarios',r['scenarios'].to_frame('Value per share ('+c['currency']+')')),('Ratios',r['ratios'].to_frame('Value')),('History',hist)]:
+        for name,df in [('Inputs',pd.Series(meta,name='Value').to_frame()),('Assumption audit',audit),('Macro context',pd.Series(auto.get('context',{}),name='Value',dtype=object).to_frame()),('DCF',pd.Series(summary,name='Value').to_frame()),('Forecast',r['forecasts']),('Sensitivity',sens),('Peer inputs',peers),('Peer multiples',r['comps'].join(peers[['currency']]) if 'currency' in peers else r['comps']),('Implied prices',r['implied'].to_frame('Value per share ('+c['currency']+')')),('Scenarios',r['scenarios'].to_frame('Value per share ('+c['currency']+')')),('Ratios',r['ratios'].to_frame('Value')),('History',hist)]:
             df.to_excel(wr,sheet_name=name)
             ws=wr.sheets[name]; ws.freeze_panes='B2'; ws.auto_filter.ref=ws.dimensions
             for cell in ws[1]: cell.font=Font(color='FFFFFF',bold=True); cell.fill=PatternFill('solid',fgColor='17364D')

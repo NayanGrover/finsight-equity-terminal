@@ -7,7 +7,7 @@ import pandas as pd
 from yahoo_pages import fetch_statement
 
 PEER_FIELDS=['price','shares','debt','cash','ebitda','net_income','revenue']
-META=['currency','quote_currency','reporting_currency','fx_rate','fx_date','fx_source','fiscal_date','price_date','source','quote_currency_source','reporting_currency_source','field_sources','data_warnings']
+META=['currency','quote_currency','reporting_currency','fx_rate','fx_date','fx_source','fiscal_date','price_date','source','quote_currency_source','reporting_currency_source','field_sources','data_warnings','industry','country','revenue_growth_pct','revenue_growth_source']
 PRESETS={
  'Indian paints':('ASIANPAINT.NS','BERGEPAINT.NS,INDIGOPNTS.NS,KANSAINER.NS,AKZOINDIA.NS'),
  'Indian automobiles':('MARUTI.NS','M&M.NS,HYUNDAI.NS,TATAMOTORS.NS,BAJAJ-AUTO.NS'),
@@ -47,6 +47,7 @@ def getrow(df,names,date):
 FIELDS={
  'revenue':('inc',['TotalRevenue']), 'ebitda':('inc',['EBITDA']),
  'net_income':('inc',['NetIncomeCommonStockholders','NetIncome']),
+ 'interest_expense':('inc',['InterestExpense','InterestExpenseNonOperating']), 'pretax_income':('inc',['PretaxIncome']), 'tax_expense':('inc',['TaxProvision']),
  'ebit':('inc',['OperatingIncome']), 'ebitda_da':('inc',['ReconciledDepreciation']),
  'debt':('bs',['TotalDebt']), 'cash':('bs',['CashAndCashEquivalents','CashCashEquivalentsAndShortTermInvestments']),
  'equity':('bs',['StockholdersEquity','CommonStockEquity']), 'assets':('bs',['TotalAssets']),
@@ -168,6 +169,7 @@ def fetch_live(ticker,full=True,allow_partial=False):
     adjusted=adjusted[np.isfinite(adjusted)&(adjusted>0)]; adjusted=adjusted if not adjusted.empty else price
     price_date=str(price.index[-1].date()); warnings=[]; provenance={}
     c=dict(ticker=ticker,name=info.get('longName') or info.get('shortName') or ticker,mode='live',currency=currency,quote_currency=quote,quote_currency_source=qsource,reporting_currency=None,reporting_currency_source=None,fx_rate=None,fx_date=None,fx_source=None,fiscal_date=None,price=float(price.iloc[-1]),price_date=price_date,source=f'https://finance.yahoo.com/quote/{ticker}/',shares=None,shares_source=None,beta=None,beta_source=None,hist=adjusted.rename('Adjusted close'),news=[])
+    c.update(country=info.get('country'),sector=info.get('sector'),industry=info.get('industry'),industry_key=info.get('industryKey'),revenue_growth_pct=None,revenue_growth_source=None,effective_tax_pct=None,effective_tax_source=None,interest_cost_pct=None,interest_cost_source=None)
     for k in FIELDS: c[k]=None
     def issue(exc):
         if not allow_partial: raise exc
@@ -187,12 +189,14 @@ def fetch_live(ticker,full=True,allow_partial=False):
     dates=sorted({d for f in frames.values() for d in f.columns if d.date()<=pd.Timestamp(price_date).date()},reverse=True)
     latest=dates[0] if dates else None
     # Fetch all absent required line items in one bounded request, including Yahoo's new revenue code.
-    optional_fields={'assets','current_debt','long_debt','ebitda_da','cfo','cash_interest'}
+    optional_fields={'assets','current_debt','long_debt','ebitda_da','cfo','cash_interest','interest_expense','pretax_income','tax_expense'}
     needed={k for k in fields if k not in optional_fields}
     if latest is None or getrow(frames['bs'],['TotalDebt'],latest) is None: needed.update(('current_debt','long_debt'))
     if latest is None or getrow(frames['inc'],['EBITDA'],latest) is None: needed.add('ebitda_da')
     keys=['annual'+n for k,(g,ns) in fields.items() if k in needed and (latest is None or getrow(frames[g],ns,latest) is None) for n in ns]
     if latest is None or getrow(frames['inc'],['TotalRevenue'],latest) is None: keys.append(V2['TotalRevenue'])
+    if full and info.get('country'):
+        keys += ['annual'+names[0] for k,(g,names) in fields.items() if k in ('interest_expense','pretax_income','tax_expense') and (latest is None or getrow(frames[g],names,latest) is None)]
     # Currency evidence for each statement; do not infer it from listing currency.
     if not valid_currency(info.get('financialCurrency')):
         keys=['annualTotalRevenue','annualTotalAssets','annualCapitalExpenditure'][:3 if full else 2]+keys
@@ -275,6 +279,37 @@ def fetch_live(ticker,full=True,allow_partial=False):
         for k in ('debt','cash','da'):
             if c[k] is not None and c[k]<0: c[k]=None; warnings.append(f'Invalid negative {k}; excluded.')
         if c['revenue'] is not None and c['revenue']<=0: c['revenue']=None; warnings.append('Nonpositive revenue; excluded.')
+        # Annual growth proxy: only positive revenues from comparable fiscal years.
+        if c['revenue'] is not None:
+            rev_hist={latest: vals['revenue']}
+            if metadata_verified:
+                for d in frames['inc'].columns:
+                    v=getrow(frames['inc'],['TotalRevenue'],d)
+                    if v is not None and v>0 and d<latest: rev_hist[d]=v
+            for (key,d),(v,code) in raw.items():
+                if key in ('annualTotalRevenue',V2['TotalRevenue']) and code==reporting and d<latest and v>0: rev_hist[d]=v
+            entry=pages.get('inc')
+            if entry and entry[1]==reporting:
+                for d in entry[0].columns:
+                    v=getrow(entry[0],['TotalRevenue'],d)
+                    if v is not None and v>0 and d<latest: rev_hist[d]=v
+            valid=[]
+            for d,v in rev_hist.items():
+                days=(latest-d).days; years=round(days/365.25)
+                if 1<=years<=4 and abs(days-years*365.25)<=45 and v>0: valid.append((years,d,v))
+            if valid:
+                years,d,v=max(valid); c['revenue_growth_pct']=float(100*((vals['revenue']/v)**(1/years)-1)); c['revenue_growth_source']=f'Yahoo annual Total Revenue {d.date()} to {latest.date()} ({years}-year CAGR; {reporting})'
+        if full:
+            tax,pt=vals.get('tax_expense'),vals.get('pretax_income')
+            if number(tax) and number(pt) and pt>0 and 0<=tax/pt<=.70:
+                c['effective_tax_pct']=100*tax/pt; c['effective_tax_source']=f'Yahoo annual tax provision / positive pretax income ({latest.date()})'
+            interest,debt=vals.get('interest_expense'),vals.get('debt')
+            if number(interest) and interest>0 and number(debt) and debt>0:
+                older=[d for d in frames['bs'].columns if abs((latest-d).days-365.25)<=45]
+                prev=getrow(frames['bs'],['TotalDebt'],max(older)) if older and metadata_verified else None
+                base=(debt+prev)/2 if number(prev) and prev>=0 else debt
+                c['interest_cost_pct']=100*interest/base; c['interest_cost_source']=f'Yahoo annual interest expense / '+('average opening and closing debt' if number(prev) and prev>=0 else 'closing debt')+f' ({latest.date()})'
+
     except ValueError as exc: issue(exc)
     required=['revenue','ebitda','net_income','debt','cash']+(['equity','ebit','da','capex','wc_cash'] if full else [])
     missing=[k for k in required if c[k] is None]
@@ -282,13 +317,42 @@ def fetch_live(ticker,full=True,allow_partial=False):
     c['data_warnings']=' | '.join(warnings); c['field_sources']=' | '.join(f'{k}: {v}' for k,v in provenance.items() if c.get(k) is not None)
     return c
 
+def industry_candidates(c,limit=3):
+    """Yahoo industry leaders in the verified company region, never a hardcoded peer list."""
+    if not c.get('industry_key') or not c.get('country'): return []
+    import yfinance as yf
+    import pycountry
+    from adaptive import country_code
+    code=country_code(c['country']); region=pycountry.countries.get(alpha_3=code) if code else None
+    if not region: return []
+    group=optional(lambda:yf.Industry(c['industry_key'],region=region.alpha_2).top_companies)
+    if not isinstance(group,pd.DataFrame) or group.empty: return []
+    symbols=group['symbol'] if 'symbol' in group.columns else group.index
+    # Restrict to same listing venue suffix when one is known (Yahoo regional lists may include overseas stocks).
+    suffix=c['ticker'].rsplit('.',1)[-1] if '.' in c['ticker'] else None
+    out=[]
+    for raw in symbols:
+        symbol=optional(lambda:ticker_symbol(str(raw)))
+        if not symbol or symbol==c['ticker'] or symbol in out: continue
+        if suffix and not symbol.endswith('.'+suffix): continue
+        if not suffix and '.' in symbol: continue
+        out.append(symbol)
+        if len(out)>=limit: break
+    return out
+
 def live_bundle(ticker,tickers):
     ticker=ticker_symbol(ticker); tickers=[ticker_symbol(x) for x in tickers if x.strip()]
     if len(tickers)>6 or len(set(tickers))!=len(tickers) or ticker in tickers: raise ValueError('Supply up to six distinct peers, excluding the target.')
     c=fetch_live(ticker,allow_partial=True); records=[]; issues=[]
+    automatic=not tickers
+    if automatic: tickers=industry_candidates(c)
+    c['peer_selection']='Yahoo industry suggestions; same listing venue, up to three candidates; verify comparability.' if automatic and tickers else 'No automatic industry peers available.' if automatic else 'Analyst-selected peers.'
     for p in tickers:
         try:
-            peer=fetch_live(p,False,allow_partial=True); records.append(peer)
+            peer=fetch_live(p,False,allow_partial=True)
+            if automatic and (peer.get('industry')!=c.get('industry') or peer.get('country')!=c.get('country') or peer.get('currency')!=c.get('currency')):
+                issues.append(f'{p}: automatic candidate excluded (industry, country or currency mismatch).'); continue
+            records.append(peer)
             if peer['data_warnings']: issues.append(f"{p}: {peer['data_warnings']}")
         except Exception as exc: issues.append(f'{p}: {exc}')
     # Multiples are dimensionless: each peer's market cap and fundamentals use its own currency.
