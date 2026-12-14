@@ -55,3 +55,57 @@ def test_live_report_currency():
     assert ('Currency','INR') in list(wb['DCF'].values)
     assert 'INR' in wb['Implied prices']['B1'].value
     assert 'currency' in [cell.value for cell in wb['Peer multiples'][1]]
+
+class MissingCurrencyTicker(Ticker):
+    def __init__(self,symbol):
+        super().__init__(symbol)
+        self.quote=self.info.pop('currency'); self.reporting=self.info.pop('financialCurrency')
+        self._data=SimpleNamespace(get_raw_json=self.raw)
+    def get_history_metadata(self): return {'currency':self.quote}
+    def raw(self,url,params,timeout):
+        return {'timeseries':{'result':[{k:[{'asOfDate':str(DATE.date()),'currencyCode':self.reporting,'reportedValue':{'raw':123}}]} for k in params['type'].split(',')]}}
+
+@pytest.mark.parametrize('ticker,currency,reporting,price',[('AAA.NS','INR','INR',100),('BBB','USD','USD',20),('DDD.L','GBP','USD',20)])
+def test_missing_both_currency_fields(monkeypatch,ticker,currency,reporting,price):
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=MissingCurrencyTicker))
+    c=fetch_live(ticker); assert c['currency']==currency and c['reporting_currency']==reporting and c['price']==price
+    assert 'price-history' in c['quote_currency_source'] and 'currencyCode' in c['reporting_currency_source']
+    if ticker=='DDD.L': assert c['revenue']==8000
+
+def test_missing_reporting_still_fails_closed(monkeypatch):
+    class Missing(MissingCurrencyTicker):
+        def raw(self,*args,**kwargs): return {}
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=Missing))
+    with pytest.raises(ValueError,match='financial reporting currency unavailable'): fetch_live('AAA.NS')
+
+def test_conflicting_reporting_currency(monkeypatch):
+    class Mixed(MissingCurrencyTicker):
+        def raw(self,*args,**kwargs):
+            result=super().raw(*args,**kwargs); result['timeseries']['result'][0]['annualTotalRevenue'][0]['currencyCode']='USD'; return result
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=Mixed))
+    with pytest.raises(ValueError,match='conflicting currencies'): fetch_live('AAA.NS')
+
+def test_fast_info_fallback(monkeypatch):
+    class Fast(MissingCurrencyTicker):
+        def get_history_metadata(self): raise RuntimeError('Unavailable')
+        @property
+        def fast_info(self): return {'currency':self.quote}
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=Fast))
+    assert fetch_live('AAA.NS')['quote_currency_source']=='Yahoo fast_info'
+
+def test_historical_shares_fallback(monkeypatch):
+    class Shares(MissingCurrencyTicker):
+        def __init__(self,symbol): super().__init__(symbol); self.info.pop('sharesOutstanding')
+        def get_shares_full(self,**kwargs): return pd.Series([90,100,999],index=pd.to_datetime(['2025-11-01','2025-12-01','2025-12-03']))
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=Shares))
+    c=fetch_live('AAA.NS'); assert c['shares']==100 and 'historical shares' in c['shares_source']
+
+def test_calculated_beta_fallback(monkeypatch):
+    import numpy as np
+    class MissingBeta(MissingCurrencyTicker):
+        def __init__(self,symbol): super().__init__(symbol); self.info.pop('beta',None)
+        def history(self,**kwargs):
+            dates=pd.date_range('2023-01-06',periods=145,freq='W-FRI'); r=np.sin(np.arange(len(dates)))*.02+.001
+            p=100*np.cumprod(1+r*(1 if self.symbol=='^NSEI' else 1.5)); return pd.DataFrame({'Close':p,'Adj Close':p},index=dates)
+    monkeypatch.setitem(sys.modules,'yfinance',SimpleNamespace(Ticker=MissingBeta))
+    c=fetch_live('AAA.NS'); assert c['beta']==pytest.approx(1.5); assert '^NSEI' in c['beta_source']

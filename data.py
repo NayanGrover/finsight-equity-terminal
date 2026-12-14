@@ -1,11 +1,12 @@
 """Live Yahoo Finance adapter; all monetary values are in major listing-currency units."""
 from datetime import timedelta
 import re
+import logging
 import numpy as np
 import pandas as pd
 
 PEER_FIELDS=['price','shares','debt','cash','ebitda','net_income','revenue']
-META=['currency','quote_currency','reporting_currency','fx_rate','fx_date','fx_source','fiscal_date','price_date','source']
+META=['currency','quote_currency','reporting_currency','fx_rate','fx_date','fx_source','fiscal_date','price_date','source','quote_currency_source','reporting_currency_source']
 PRESETS={
  'Indian paints':('ASIANPAINT.NS','BERGEPAINT.NS,INDIGOPNTS.NS,KANSAINER.NS,AKZOINDIA.NS'),
  'Indian automobiles':('MARUTI.NS','M&M.NS,HYUNDAI.NS,TATAMOTORS.NS,BAJAJ-AUTO.NS'),
@@ -45,37 +46,113 @@ def fx_rate(yf,source,target,asof):
         except Exception: continue
     raise ValueError(f'No recent Yahoo FX quote for {source}/{target}; cannot safely combine currencies.')
 
+def optional(fn, default=None):
+    try:
+        return fn()
+    except Exception as exc:
+        logging.info('Optional Yahoo metadata unavailable: %s', type(exc).__name__)
+        return default
+
+def valid_currency(value):
+    try: currency_unit(value); return True
+    except (ValueError, TypeError): return False
+
+def number(value):
+    try: return np.isfinite(float(value))
+    except (ValueError, TypeError): return False
+
+def quote_currency(t,info,ticker):
+    raw=info.get('currency')
+    if valid_currency(raw): return raw,'Yahoo quote metadata'
+    meta=optional(lambda: t.get_history_metadata(),{}) or {}
+    raw=meta.get('currency')
+    if valid_currency(raw): return raw,'Yahoo price-history metadata'
+    raw=optional(lambda: t.fast_info['currency'])
+    if valid_currency(raw): return raw,'Yahoo fast_info'
+    raise ValueError(f'{ticker}: Yahoo did not return the listing currency in quote or price metadata. Retry later; no currency is assumed.')
+
+def statement_currency(t,info,ticker,date,full):
+    raw=info.get('financialCurrency')
+    if valid_currency(raw): return raw,'Yahoo financialCurrency metadata'
+    # Read the currency on the actual annual records, not the exchange suffix.
+    # yfinance's formatted statements discard currencyCode from the raw payload.
+    keys=['annualTotalRevenue','annualTotalAssets'] + (['annualCapitalExpenditure'] if full else [])
+    day=pd.Timestamp(date).date(); start=pd.Timestamp(day,tz='UTC')-pd.Timedelta(days=7); end=pd.Timestamp(day,tz='UTC')+pd.Timedelta(days=7)
+    url=f'https://query2.finance.yahoo.com/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}'
+    params={'symbol':ticker,'type':','.join(keys),'period1':int(start.timestamp()),'period2':int(end.timestamp())}
+    payload=optional(lambda: t._data.get_raw_json(url,params=params,timeout=15),{}) or {}
+    results=(payload.get('timeseries') or {}).get('result') or []
+    found={k:set() for k in keys}
+    for series in results:
+        for key in keys:
+            for item in (series.get(key) or []):
+                if not isinstance(item,dict) or item.get('asOfDate')!=str(day): continue
+                code=item.get('currencyCode')
+                if valid_currency(code) and number((item.get('reportedValue') or {}).get('raw')): found[key].add(code)
+    codes=set().union(*found.values())
+    if len(codes)>1: raise ValueError(f'{ticker}: Yahoo annual statements report conflicting currencies. Cannot combine them safely.')
+    if len(codes)==1 and all(found.values()): return codes.pop(),'Yahoo annual statement currencyCode (income, balance sheet'+(', cash flow' if full else '')+')'
+    raise ValueError(f'{ticker}: Yahoo financial reporting currency unavailable for {day}. No INR/USD assumption made. Retry later or choose another ticker.')
+
+def latest_shares(t,info,price_date):
+    shares=info.get('sharesOutstanding')
+    if number(shares) and float(shares)>0: return float(shares),'Yahoo sharesOutstanding'
+    series=optional(lambda: t.get_shares_full(start=str(pd.Timestamp(price_date)-pd.Timedelta(days=365))[:10],end=str(pd.Timestamp(price_date)+pd.Timedelta(days=1))[:10]))
+    if isinstance(series,pd.Series):
+        series=series.dropna().sort_index(); series=series[pd.to_datetime(series.index).date<=pd.Timestamp(price_date).date()]
+        if not series.empty and number(series.iloc[-1]) and float(series.iloc[-1])>0:
+            return float(series.iloc[-1]),f'Yahoo historical shares ({series.index[-1].date()})'
+    raise ValueError('Yahoo shares outstanding unavailable; retry later.')
+
+def estimate_beta(yf,ticker,info,adjusted):
+    """Fallback only for supported local benchmarks; weekly returns over up to 5 years."""
+    beta=info.get('beta')
+    if number(beta): return float(beta),'Yahoo reported beta'
+    benchmarks={'.NS':'^NSEI','.BO':'^BSESN','.L':'^FTSE','.DE':'^GDAXI','.T':'^N225','.HK':'^HSI','.AX':'^AXJO','.TO':'^GSPTSE','.PA':'^FCHI'}
+    benchmark=next((v for k,v in benchmarks.items() if ticker.endswith(k)),None)
+    if not benchmark and info.get('exchange') in ('NMS','NYQ','NGM','NCM','ASE','BTS'): benchmark='^GSPC'
+    if not benchmark: raise ValueError(f'{ticker}: Yahoo beta unavailable and no supported market benchmark identified.')
+    h=optional(lambda: yf.Ticker(benchmark).history(period='5y',auto_adjust=True))
+    if not isinstance(h,pd.DataFrame) or h.empty or 'Close' not in h: raise ValueError(f'{ticker}: Yahoo beta and benchmark data unavailable.')
+    def weekly(series):
+        series=series.dropna().sort_index().copy(); series.index=pd.DatetimeIndex(series.index).tz_localize(None)
+        return series.resample('W-FRI').last().pct_change(fill_method=None)
+    joined=pd.concat([weekly(adjusted),weekly(h['Close'])],axis=1).dropna(); joined=joined[np.isfinite(joined).all(axis=1)]
+    if len(joined)<52 or joined.iloc[:,1].var()<=0: raise ValueError(f'{ticker}: not enough benchmark history to calculate beta (52 weekly observations required).')
+    beta=float(joined.iloc[:,0].cov(joined.iloc[:,1])/joined.iloc[:,1].var())
+    if not number(beta): raise ValueError(f'{ticker}: calculated beta is not finite.')
+    return beta,f'Calculated weekly beta vs {benchmark}; {len(joined)} paired returns (up to 5 years)'
+
 def fetch_live(ticker,full=True):
     import yfinance as yf
-    ticker=ticker_symbol(ticker); t=yf.Ticker(ticker); info=t.info
+    ticker=ticker_symbol(ticker); t=yf.Ticker(ticker); info=optional(lambda: t.info,{}) or {}
     if info.get('quoteType') not in (None,'EQUITY'): raise ValueError(f'{ticker}: only listed common equities are supported.')
     if info.get('sector') in ('Financial Services','Financials'): raise ValueError(f'{ticker}: banks and financial companies need a different valuation method.')
     inc=t.income_stmt; bs=t.balance_sheet; dates=inc.columns.intersection(bs.columns)
     if full:
         cf=t.cashflow; dates=dates.intersection(cf.columns)
     if len(dates)==0: raise ValueError(f'{ticker}: no common annual statement date.')
-    date=max(dates); quote=info.get('currency'); reporting=info.get('financialCurrency')
-    currency,scale=currency_unit(quote); report_currency,report_scale=currency_unit(reporting)
+    date=max(dates)
     h=t.history(period='5y' if full else '1mo',auto_adjust=False)
     if h.empty or 'Close' not in h: raise ValueError(f'{ticker}: price history unavailable.')
+    quote,qsource=quote_currency(t,info,ticker); reporting,rsource=statement_currency(t,info,ticker,date,full)
+    currency,scale=currency_unit(quote); report_currency,report_scale=currency_unit(reporting)
     price=h.Close.dropna().sort_index()*scale; adjusted=(h['Adj Close'].dropna().sort_index()*scale if 'Adj Close' in h else price)
     if price.empty or adjusted.empty: raise ValueError(f'{ticker}: missing prices.')
     price_date=str(price.index[-1].date())
     if pd.Timestamp(date).date()>pd.Timestamp(price_date).date(): raise ValueError(f'{ticker}: financial period is later than available price.')
     fx,fxdate,fxsource=fx_rate(yf,report_currency,currency,price_date); factor=fx*report_scale
-    shares=info.get('sharesOutstanding')
-    if shares is None or not np.isfinite(shares) or shares<=0: raise ValueError(f'{ticker}: shares outstanding unavailable.')
+    shares,shares_source=latest_shares(t,info,price_date)
     # Cross-listed depositary receipts can have a different share basis; block known ADRs.
     if 'ADR' in str(info.get('longName','')).upper() or 'DEPOSITARY' in str(info.get('longName','')).upper(): raise ValueError(f'{ticker}: depositary receipt share conversion not supported; use the primary listing.')
     def money(df,names): return row(df,names,date)*factor
-    c=dict(ticker=ticker,name=info.get('longName') or info.get('shortName') or ticker,mode='live',currency=currency,quote_currency=quote,reporting_currency=reporting,fx_rate=fx,fx_date=fxdate,fx_source=fxsource,price=float(price.iloc[-1]),price_date=price_date,fiscal_date=str(pd.Timestamp(date).date()),shares=float(shares),debt=money(bs,['Total Debt']),cash=money(bs,['Cash And Cash Equivalents','Cash Cash Equivalents And Short Term Investments']),revenue=money(inc,['Total Revenue']),ebitda=money(inc,['EBITDA','Normalized EBITDA']),net_income=money(inc,['Net Income Common Stockholders','Net Income']),source=f'https://finance.yahoo.com/quote/{ticker}/')
+    c=dict(ticker=ticker,name=info.get('longName') or info.get('shortName') or ticker,mode='live',currency=currency,quote_currency=quote,reporting_currency=reporting,quote_currency_source=qsource,reporting_currency_source=rsource,shares_source=shares_source,fx_rate=fx,fx_date=fxdate,fx_source=fxsource,price=float(price.iloc[-1]),price_date=price_date,fiscal_date=str(pd.Timestamp(date).date()),shares=float(shares),debt=money(bs,['Total Debt']),cash=money(bs,['Cash And Cash Equivalents','Cash Cash Equivalents And Short Term Investments']),revenue=money(inc,['Total Revenue']),ebitda=money(inc,['EBITDA','Normalized EBITDA']),net_income=money(inc,['Net Income Common Stockholders','Net Income']),source=f'https://finance.yahoo.com/quote/{ticker}/')
     if c['price']<=0 or c['debt']<0 or c['cash']<0 or c['revenue']<=0: raise ValueError(f'{ticker}: invalid fundamental or price input.')
     if full:
-        beta=info.get('beta')
-        if beta is None or not np.isfinite(beta): raise ValueError(f'{ticker}: beta unavailable; no default substituted.')
+        beta,beta_source=estimate_beta(yf,ticker,info,adjusted)
         # Cash-flow working-capital contribution has the opposite sign to investment in NWC.
         # EBIT approach avoids cross-country interest-paid cash-flow classification differences.
-        c.update(beta=float(beta),equity=money(bs,['Stockholders Equity','Common Stock Equity']),ebit=money(inc,['Operating Income','EBIT']),da=money(cf,['Depreciation And Amortization','Depreciation Amortization Depletion']),capex=abs(money(cf,['Capital Expenditure'])),wc_cash=money(cf,['Change In Working Capital']),hist=adjusted.rename('Adjusted close'),news=[])
+        c.update(beta=float(beta),beta_source=beta_source,equity=money(bs,['Stockholders Equity','Common Stock Equity']),ebit=money(inc,['Operating Income','EBIT']),da=money(cf,['Depreciation And Amortization','Depreciation Amortization Depletion']),capex=abs(money(cf,['Capital Expenditure'])),wc_cash=money(cf,['Change In Working Capital']),hist=adjusted.rename('Adjusted close'),news=[])
         if c['da']<0: raise ValueError(f'{ticker}: negative D&A, verify source statements.')
         try:
             c['news']=[n.get('content',n).get('title','') for n in (t.news or [])[:5] if n.get('content',n).get('title')]
