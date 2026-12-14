@@ -13,7 +13,7 @@ from reports import excel
 from company_search import lookup
 from adaptive import derive, KEYS
 
-app = FastAPI(title='FinSight Equity API', version='4.6')
+app = FastAPI(title='FinSight Equity API', version='4.7')
 app.add_middleware(CORSMiddleware, allow_origins=['https://nayangrover.github.io'], allow_methods=['GET','POST'], allow_headers=['Content-Type'])
 TTL=900
 MAX_CACHE=24
@@ -37,7 +37,7 @@ class ReportRequest(BaseModel):
     fade: float|None=Field(default=None,ge=-30,le=30)
 
 @app.get('/api/health')
-def health(): return {'status':'ok','version':'4.6','provider':'Yahoo Finance via yfinance'}
+def health(): return {'status':'ok','version':'4.7','provider':'Yahoo Finance via yfinance'}
 
 @app.get('/api/search')
 def search(q: str=Query(min_length=2,max_length=100)):
