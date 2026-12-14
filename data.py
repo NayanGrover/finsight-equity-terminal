@@ -71,6 +71,32 @@ def quote_currency(t,info,ticker):
     if valid_currency(raw): return raw,'Yahoo fast_info'
     raise ValueError(f'{ticker}: Yahoo did not return the listing currency in quote or price metadata. Retry later; no currency is assumed.')
 
+# Audited consolidated FY26 NSE filings, amounts originally in INR lakhs.
+# These are validation anchors only: never substitute them for Yahoo financial values.
+# Keyed by exact primary listing and period; never infer reporting currency from suffix.
+_NSE_FILINGS = {
+    ('ASIANPAINT.NS','2026-03-31'): ('Asian Paints Limited',3558354,3453449,'174871_15072026203521'),
+    ('BERGEPAINT.NS','2026-03-31'): ('Berger Paints India Limited',1188025,1005726,'156976_12052026183722'),
+    ('INDIGOPNTS.NS','2026-03-31'): ('Indigo Paints Limited',140501.68,162895.15,'160368_22052026203414'),
+    ('KANSAINER.NS','2026-03-31'): ('Kansai Nerolac Paints Limited',805191,871111,'155896_06052026203655'),
+    ('MARUTI.NS','2026-03-31'): ('Maruti Suzuki India Limited',18331600,14888100,'153810_28042026194740'),
+}
+
+def filing_currency(t,ticker,date,codes):
+    day=str(pd.Timestamp(date).date())
+    entry=_NSE_FILINGS.get((ticker,day))
+    if entry is None: return None
+    if codes and codes != {'INR'}:
+        raise ValueError(f'{ticker}: Yahoo statement currency conflicts with audited NSE filing. No conversion made.')
+    name,rev_lakh,assets_lakh,filing_id=entry
+    # Both income and balance sheet must match the filing in major INR units.
+    # Allow vendor classification/rounding differences up to 5%, not FX or unit mismatches.
+    for actual,expected,label in [(row(t.income_stmt,['Total Revenue'],date),rev_lakh*100000,'revenue'),(row(t.balance_sheet,['Total Assets'],date),assets_lakh*100000,'total assets')]:
+        if not np.isclose(actual,expected,rtol=.05,atol=0):
+            raise ValueError(f'{ticker}: Yahoo {label} does not reconcile within 5% to audited INR filing for {day}. Cannot confirm reporting currency or units.')
+    url='https://nsearchives.nseindia.com/corporate/ixbrl/INTEGRATED_FILING_INDAS_'+filing_id+'_iXBRL_WEB.html'
+    return 'INR',f'Audited NSE consolidated filing ({day}); Yahoo revenue and assets checked within 5%: {url}'
+
 def statement_currency(t,info,ticker,date,full):
     raw=info.get('financialCurrency')
     if valid_currency(raw): return raw,'Yahoo financialCurrency metadata'
@@ -92,7 +118,9 @@ def statement_currency(t,info,ticker,date,full):
     codes=set().union(*found.values())
     if len(codes)>1: raise ValueError(f'{ticker}: Yahoo annual statements report conflicting currencies. Cannot combine them safely.')
     if len(codes)==1 and all(found.values()): return codes.pop(),'Yahoo annual statement currencyCode (income, balance sheet'+(', cash flow' if full else '')+')'
-    raise ValueError(f'{ticker}: Yahoo financial reporting currency unavailable for {day}. No INR/USD assumption made. Retry later or choose another ticker.')
+    verified=filing_currency(t,ticker,date,codes)
+    if verified: return verified
+    raise ValueError(f'{ticker}: Yahoo financial reporting currency unavailable for {day}; no verified filing fallback for this ticker and period. No currency assumed.')
 
 def latest_shares(t,info,price_date):
     shares=info.get('sharesOutstanding')
@@ -102,6 +130,8 @@ def latest_shares(t,info,price_date):
         series=series.dropna().sort_index(); series=series[pd.to_datetime(series.index).date<=pd.Timestamp(price_date).date()]
         if not series.empty and number(series.iloc[-1]) and float(series.iloc[-1])>0:
             return float(series.iloc[-1]),f'Yahoo historical shares ({series.index[-1].date()})'
+    shares=optional(lambda: t.fast_info['shares'])
+    if number(shares) and float(shares)>0: return float(shares),'Yahoo fast_info shares'
     raise ValueError('Yahoo shares outstanding unavailable; retry later.')
 
 def estimate_beta(yf,ticker,info,adjusted):
@@ -146,7 +176,7 @@ def fetch_live(ticker,full=True):
     # Cross-listed depositary receipts can have a different share basis; block known ADRs.
     if 'ADR' in str(info.get('longName','')).upper() or 'DEPOSITARY' in str(info.get('longName','')).upper(): raise ValueError(f'{ticker}: depositary receipt share conversion not supported; use the primary listing.')
     def money(df,names): return row(df,names,date)*factor
-    c=dict(ticker=ticker,name=info.get('longName') or info.get('shortName') or ticker,mode='live',currency=currency,quote_currency=quote,reporting_currency=reporting,quote_currency_source=qsource,reporting_currency_source=rsource,shares_source=shares_source,fx_rate=fx,fx_date=fxdate,fx_source=fxsource,price=float(price.iloc[-1]),price_date=price_date,fiscal_date=str(pd.Timestamp(date).date()),shares=float(shares),debt=money(bs,['Total Debt']),cash=money(bs,['Cash And Cash Equivalents','Cash Cash Equivalents And Short Term Investments']),revenue=money(inc,['Total Revenue']),ebitda=money(inc,['EBITDA','Normalized EBITDA']),net_income=money(inc,['Net Income Common Stockholders','Net Income']),source=f'https://finance.yahoo.com/quote/{ticker}/')
+    c=dict(ticker=ticker,name=info.get('longName') or info.get('shortName') or _NSE_FILINGS.get((ticker,str(pd.Timestamp(date).date())),(ticker,))[0],mode='live',currency=currency,quote_currency=quote,reporting_currency=reporting,quote_currency_source=qsource,reporting_currency_source=rsource,shares_source=shares_source,fx_rate=fx,fx_date=fxdate,fx_source=fxsource,price=float(price.iloc[-1]),price_date=price_date,fiscal_date=str(pd.Timestamp(date).date()),shares=float(shares),debt=money(bs,['Total Debt']),cash=money(bs,['Cash And Cash Equivalents','Cash Cash Equivalents And Short Term Investments']),revenue=money(inc,['Total Revenue']),ebitda=money(inc,['EBITDA','Normalized EBITDA']),net_income=money(inc,['Net Income Common Stockholders','Net Income']),source=f'https://finance.yahoo.com/quote/{ticker}/')
     if c['price']<=0 or c['debt']<0 or c['cash']<0 or c['revenue']<=0: raise ValueError(f'{ticker}: invalid fundamental or price input.')
     if full:
         beta,beta_source=estimate_beta(yf,ticker,info,adjusted)

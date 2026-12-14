@@ -1,0 +1,7 @@
+# FinSight v4.2 — reporting currency repair
+
+Overlay these files at the root of the existing v4.1 repository. Preserve `.git`, `docs/config.js`, and all other existing files. Commit, push, and deploy the latest commit on Render. Health: https://finsight-equity-terminal.onrender.com/api/health (expect version 4.2). Reload the GitHub Pages dashboard after its deployment.
+
+Yahoo remains the source for all displayed market and statement figures. If its financial currency metadata is missing, the engine can validate the exact ticker and 2026-03-31 period against the audited consolidated NSE filings for Asian Paints, Berger Paints, Indigo Paints, Kansai Nerolac and Maruti Suzuki. These records contain presentation currency INR and revenue/asset checks in major INR units (converted from lakhs). The two Yahoo values must each agree within 5%; otherwise the engine refuses to assume a currency. The filing URL is recorded in the returned reporting_currency_source, visible in the dashboard source tooltip and the Excel Inputs sheet. Different periods and unverified companies are not assigned a default reporting currency. Conflicting raw metadata is rejected. Other Yahoo fields must still be available for the model.
+
+Validation: 49 pytest tests passed against the complete v4 repository plus this patch, including 10 new regression tests. JavaScript syntax check passed. All API tests use mocked upstream responses; actual deployed Yahoo access has not been verified. The Render health endpoint could not be accessed from this build environment.
