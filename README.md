@@ -1,55 +1,48 @@
-# FinSight | Equity Terminal
+# FinSight | Equity Terminal 4.0
 
-**Global equity research workspace · Live Yahoo Finance · Python / Streamlit**
+**Custom financial research workstation — HTML, CSS, JavaScript and FastAPI. No Streamlit.**
 
-FinSight retrieves actual listed-company market prices and financial statements, builds a five-year FCFF DCF, compares peer multiples, and exports a research snapshot. There is no fictional company, offline demo or fallback to invented data in the application. Network-free fixtures exist only in automated tests.
+A responsive, dark institutional-style research dashboard with ticker search, daily historical prices, company financials, FCFF discounted cash flow, WACC and terminal-growth sensitivity, scenarios, reverse DCF, peer multiples, and Excel research reports. No fictional company is shipped in the application. Test fixtures are confined to `tests/`.
 
-## Deploy the live dashboard
+## Deployment: keep your current GitHub Pages URL
 
-1. Put the contents of this repository in a public GitHub repository (not the ZIP itself).
-2. Visit [Streamlit Community Cloud](https://share.streamlit.io/), sign in with GitHub and create an app.
-3. Select your repository and branch (`main`), set the main file to `app.py`, and select Python 3.12 if offered. Deploy.
-4. Open the resulting `*.streamlit.app` address. Select a research universe, or enter your own ticker, and click **Load research universe**.
+GitHub Pages serves the custom dashboard; the Python API retrieves Yahoo Finance data. Both can live in one GitHub repository. Render also serves the same dashboard at its own URL if you want to skip GitHub Pages.
 
-GitHub Pages cannot execute Python. The included `index.html` and `docs/index.html` are static landing pages, not financial dashboards. To connect them to your deployed app, edit `app-url.js` in the selected publishing folder and set `window.FINSIGHT_APP_URL` to your actual Streamlit URL. Commit and push. In Settings → Pages, choose main / root or main / docs. Alternatively, share the Streamlit link directly.
+1. Back up your current repository. In GitHub Desktop choose Repository > Show in Explorer. Replace the old project files with the contents of this ZIP, preserving the hidden `.git` directory. Remove old `app.py`, `.streamlit/`, `app-url.js`, `docs/app-url.js`, `docs/sample.js` and obsolete demo outputs if present. Do not delete `.git`. Commit and push to `main`.
+2. Visit https://dashboard.render.com/ and connect GitHub. Create a **Web Service** from `NayanGrover/finsight-equity-terminal` (or import the included `render.yaml` as a Blueprint). Choose the Free instance, Python runtime, main branch, and the repository root. Build command: `pip install -r requirements.txt`. Start command: `uvicorn server:app --host 0.0.0.0 --port $PORT`. Set environment variable `PYTHON_VERSION=3.12.10`. Health check path: `/api/health`.
+3. Once the Render service is deployed, open its actual HTTPS URL and test `/api/health`. Open the root URL to see the custom dashboard, and try `ASIANPAINT.NS` or another primary listing. Yahoo Finance may block cloud requests, rate-limit requests or omit required data; check the service logs for upstream failures.
+4. In your local repository open **`docs/config.js`**. Set `window.FINSIGHT_API_BASE = "https://YOUR-ACTUAL-SERVICE.onrender.com";` (replace the example with the actual URL, without a trailing slash). Commit and push. This is the only API URL config file.
+5. GitHub Pages settings can remain `main / (root)` or `main /docs`; both entry points load the same assets and configuration. Your existing URL `https://nayangrover.github.io/finsight-equity-terminal/` is the dashboard, not a redirect or Streamlit embed. If you fork or change GitHub usernames, update the CORS origin in `server.py`.
 
-### Updating an older FinSight repository
+Render's free service may sleep after 15 minutes idle. Initial requests can take longer while it wakes; free usage limits and upstream data access apply. The full service is not deployed by this ZIP. No API keys are required by this implementation, and no secret belongs in client JS.
 
-In GitHub Desktop select Repository → Show in Explorer. Keep the hidden `.git` directory, but remove old `docs`, `outputs`, `tests`, and any previous static demonstration HTML/JS assets. Extract this archive's contents into the repository root, replacing matching files. Commit all deletions and changes, then Push origin. Existing Streamlit deployments should rebuild after the push. Do not preserve old sample screenshots or reports in the deployed website.
+## Local run (Windows)
 
-## Local development (Windows)
-
-Double-click `run_windows.bat`, or run:
+Double-click `run_windows.bat` or run the following in PowerShell from the project directory:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m streamlit run app.py
+.\.venv\Scripts\python.exe -m uvicorn server:app --host 127.0.0.1 --port 8000
 ```
 
-CLI example (assumptions are illustrative, not verified market inputs):
+Then open http://127.0.0.1:8000/ in a browser. The local and Render dashboards use a same-origin API, regardless of the GitHub Pages API URL.
 
-```powershell
-python terminal.py --ticker ASIANPAINT.NS --peers BERGEPAINT.NS INDIGOPNTS.NS KANSAINER.NS --rf .065 --erp .05 --tax .25 --kd .08 --terminal-growth .04
+## Research methodology
+
+- Yahoo Finance via yfinance: latest available unadjusted daily close for the reference price, adjusted price series for charts, latest shared annual statement date, shares outstanding and beta.
+- International primary listings: e.g. ASIANPAINT.NS (INR), AAPL (USD), SHEL.L (GBP), SAP.DE (EUR), 7203.T (JPY). Availability is provider-dependent. Known pence/cents quote conventions are normalized to major currency units. Financial statements in different reporting currencies are converted at a dated Yahoo FX rate; no invented FX rate is substituted. Peer market caps and EV are displayed in their own currencies; medians are dimensionless.
+- FCFF proxy = EBIT × (1 − tax) + D&A − capex + cash-flow working-capital contribution. Five-year forecast and Gordon-growth terminal value. CAPM and WACC use editable analyst assumptions, which are illustrative and **not** automatically calibrated to the selected country's market rates. Reconcile all data against filings before relying on it.
+- At least two valid peers per multiple; invalid or unavailable peers are reported and omitted. Banks/financial institutions, known depositary receipts and non-equities are not supported. Missing required data or nonpositive base FCFF blocks the DCF rather than fabricating a value. Unverified Yahoo classifications and cross-listing share bases may still need manual checks.
+- Browser valuations respond instantly to assumptions. Excel exports use the same source snapshot cached for 15 minutes; reload if it expires. The workbook is a research snapshot, not a standalone formula-driven valuation model.
+- Data is retrieved on request (or from a short-lived in-memory cache), not a streaming exchange feed. Yahoo Finance is an unofficial data source for yfinance; check Yahoo's terms and data redistribution rights before public or commercial use. No guaranteed availability.
+
+## Tests
+
+```bash
+python -m pytest tests -q
 ```
 
-## Research capabilities
+31 checks passed in the build environment, covering valuation, mocked Yahoo data, currency normalization/translation, API, Excel reports, and browser/Python numerical parity (Node required for parity). A separate Chromium test with injected mock responses verified navigation, sliders, currency formatting, download behavior, mobile width and failed-load handling. Actual Yahoo network access and deployed Render/GitHub Pages were not verified. No sample-company numbers are presented on the deployed dashboard.
 
-- Yahoo Finance via `yfinance`: five-year adjusted history, latest available unadjusted daily close, annual income statement, balance sheet and cash flow statement, shares outstanding and beta.
-- International ticker support: e.g. `ASIANPAINT.NS`, `MARUTI.NS`, `AAPL`, `MSFT`, `7203.T`, `SAP.DE`, `SHEL.L`. Availability and peer suitability must be confirmed at runtime.
-- CAPM/WACC, five-year FCFF DCF, terminal-value concentration, 5×5 sensitivity, bear/base/bull paths, bounded reverse DCF and median P/E, EV/EBITDA and EV/Sales.
-- Downloadable Excel analysis snapshot and Markdown research summary. Excel is not a standalone formula model.
-
-## Currency methodology
-
-The model uses the security's **major listing currency**, read from Yahoo, rather than hard-coding USD. All price and financial inputs are normalized before valuation. If the quote uses pence (`GBp`/`GBX`), prices are divided by 100 and shown in GBP. If reporting currency differs from the normalized listing currency, financial amounts are translated using the latest available Yahoo FX daily close at or before the reference price date, within ten days. This is a valuation-date translation approximation, not an accounting translation of historical flows. FX rate, date and source are recorded; missing FX data blocks the affected company. Each peer's multiples are computed in its own consistent currency, with at least two valid peers per multiple. No cross-currency market caps are aggregated. Use primary listings; ADRs and nonstandard share classes require additional reconciliation.
-
-## Methodology and limitations
-
-FCFF proxy = operating income × (1 − tax) + D&A − capex + cash-flow statement change in working capital (cash contribution sign). It avoids assuming that interest paid is classified in operating cash flow internationally. Verify the statement line definitions, one-off adjustments, capex and cash balances against filings. Nonpositive starting FCFF and invalid WACC/terminal growth block the DCF. Financial companies require a different model. Annual data may be stale and prices are daily closes, not streaming quotes. Assumption presets are illustrative only; choose currency-consistent risk-free rates, equity risk premiums, debt costs and terminal growth and record sources/dates. Yahoo may throttle requests or omit statement rows. Missing target data produces an explicit error; missing peers are excluded and disclosed. No fake data is substituted. Yahoo Finance is a third-party source; review its terms before public redistribution or commercial use.
-
-## Verification
-
-`python -m pytest tests -q` runs valuation and mocked Yahoo adapter tests, including INR/USD/GBP, pence normalization, FX translation, missing peers, missing target data and no-peer behavior. Live Yahoo requests and the Streamlit runtime are not verified in the build environment; validate them on deployment. GitHub Actions runs the network-free tests on pushes and PRs.
-
-Educational project; not investment advice. Model outputs are not recommendations.
+**Educational portfolio project, not investment advice.**
