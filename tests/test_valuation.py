@@ -5,7 +5,8 @@ import numpy as np
 import pandas as pd
 import pytest
 from valuation import *
-from data import synthetic_company,synthetic_peers,live_bundle,row
+from data import live_bundle,row
+from fixtures import synthetic_company,synthetic_peers
 from reports import excel,tear_sheet,charts
 from io import BytesIO
 from openpyxl import load_workbook

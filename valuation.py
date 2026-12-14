@@ -40,7 +40,7 @@ def comps_table(peers):
     return pd.DataFrame({'Market cap':mc,'Enterprise value':ev,'EV/EBITDA':ev.where(ev>0)/p.ebitda.where(p.ebitda>0),'P/E':mc/p.net_income.where(p.net_income>0),'EV/Sales':ev.where(ev>0)/p.revenue.where(p.revenue>0)})
 
 def implied_price_from_comps(c,table):
-    m=table[['EV/EBITDA','P/E','EV/Sales']].median(); nd=c['debt']-c['cash']; s=c['shares']
+    valid=table[['EV/EBITDA','P/E','EV/Sales']]; m=valid.median().where(valid.count()>=2); nd=c['debt']-c['cash']; s=c['shares']
     return pd.Series({'EV/EBITDA':(m['EV/EBITDA']*c['ebitda']-nd)/s if c['ebitda']>0 else np.nan,'P/E':m['P/E']*c['net_income']/s if c['net_income']>0 else np.nan,'EV/Sales':(m['EV/Sales']*c['revenue']-nd)/s if c['revenue']>0 else np.nan})
 
 def key_ratios(c):
@@ -48,7 +48,7 @@ def key_ratios(c):
     return pd.Series({'Market cap':mc,'Enterprise value':ev,'P/E':div(mc,c['net_income']),'EV/EBITDA':div(ev,c['ebitda']),'EV/Sales':div(ev,c['revenue']),'EBITDA margin':div(c['ebitda'],c['revenue']),'Net margin':div(c['net_income'],c['revenue']),'ROE (ending equity)':div(c['net_income'],c['equity']),'Net debt/EBITDA':div(c['debt']-c['cash'],c['ebitda'])})
 
 def analyse(c,peers,a):
-    a.validate(); ke=capm(a.rf,c['beta'],a.erp); w=wacc(c['price']*c['shares'],c['debt'],ke,a.kd,a.tax); nd=c['debt']-c['cash']; fcf=c['fcf0'] if c['mode']=='synthetic' else c['cfo']-c['capex']+c['interest']*(1-a.tax)
+    a.validate(); ke=capm(a.rf,c['beta'],a.erp); w=wacc(c['price']*c['shares'],c['debt'],ke,a.kd,a.tax); nd=c['debt']-c['cash']; fcf=c['fcf0'] if 'fcf0' in c else c['ebit']*(1-a.tax)+c['da']-c['capex']+c['wc_cash']
     calc=lambda growth,rate=w,g=a.terminal: dcf(fcf,growth,rate,g,nd,c['shares'])
     d=calc(a.growth); s=sensitivity(fcf,a.growth,nd,c['shares'],[w+x for x in (-.01,-.005,0,.005,.01)],[a.terminal+x for x in (-.005,-.0025,0,.0025,.005)])
     t=comps_table(peers); imp=implied_price_from_comps(c,t)
